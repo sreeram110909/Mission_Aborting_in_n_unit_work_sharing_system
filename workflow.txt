@@ -1,0 +1,180 @@
+Complete Workflow: Mission Aborting in an n-Unit Work-Sharing System
+====================================================================
+
+This document walks through how the entire project works — from setting up the system
+parameters all the way to interpreting the final results. Think of it as a behind-the-scenes
+guide to what the code is actually doing and why each piece matters.
+
+
+STEP 1 — Defining the System
+------------------------------
+Everything starts with the parameters in config/parameters.py. These values define what kind
+of system we're modeling:
+
+  - n = 6 units working together on a shared mission
+  - W = 1000 total units of work to complete
+  - η (eta) = 450 — controls how long units typically last (Weibull scale)
+  - β (beta) = 1.3 — controls the failure rate pattern (Weibull shape)
+  - δ (delta) = 0.8 — a stress multiplier for the rescue phase
+  - CU = 100 — cost incurred when a rescue operation happens
+  - CD = 1000 — cost of total system failure (much heavier penalty)
+
+We also define work rate functions g_M(k) and g_R(k), which tell us how fast k units
+work during the mission phase and the rescue phase respectively.
+
+The policy we're trying to optimize is L(k) = [L₁, L₂, L₃, L₄, L₅], where each Lₖ is
+a work threshold — if a unit fails while accumulated work is below this threshold, the
+system aborts to rescue mode.
+
+
+STEP 2 — Modeling Unit Reliability
+------------------------------------
+Before we can simulate anything, we need to know how likely a unit is to fail.
+We use the Weibull distribution for this:
+
+    R(t) = exp(-(t / η)^β)
+
+This gives us the probability that a unit is still alive at time t. The parameters η and β
+let us tune whether failures are more likely early on (infant mortality), at a constant rate,
+or increasingly likely over time (wear-out). In this project, β = 1.3 means failures lean
+slightly toward the wear-out pattern.
+
+This is implemented in core/weibull.py.
+
+
+STEP 3 — Running the Monte Carlo Simulation
+--------------------------------------------
+The heart of the project is core/algorithm_1.py. It simulates how probability flows
+through the system as work accumulates.
+
+Here's the basic approach:
+  - We discretize the total work W into m steps (m = 100 during optimization, higher for final results)
+  - We track Q[k, i] — the probability that the system is in the mission phase with k units
+    active after completing step i of work
+  - We also track U[k, i] — probabilities in the rescue phase
+
+At each step, we calculate how likely it is for a unit to fail. If a failure happens:
+  - And work x < L[k]: the system aborts to rescue mode
+  - And work x ≥ L[k]: the mission continues with k-1 units (can't go back to rescue)
+  - If no units fail: mission continues normally
+
+This forward pass gives us MSP (Mission Success Probability) — the chance the mission
+completes without any abort.
+
+Then we do a backward pass for the rescue phase to get RSP (Rescue Success Probability) —
+the chance the rescue team successfully finishes the remaining work after an abort.
+
+
+STEP 4 — Computing Performance Metrics
+----------------------------------------
+Once we have MSP and RSP from the simulation, the rest follows :
+
+  DAP (Damage Avoidance Probability) = MSP + RSP
+  Expected Cost = CU × (1 - MSP) + CD × (1 - DAP)
+
+The expected cost is what we're trying to minimize. It penalizes both unnecessary rescues
+(via CU) and total system failures (via CD). Since CD >> CU, the algorithm learns to
+strongly avoid disasters while accepting occasional rescue operations.
+
+
+STEP 5 — Setting Up the Genetic Algorithm
+-------------------------------------------
+The simulation tells us how good a given policy L(k) is. But there are infinitely many
+possible policies — we can't just try them all. That's where the Genetic Algorithm comes in
+(optimization/genetic_algorithm.py).
+
+We represent each candidate policy as a chromosome of 5 genes — normalized values in [0,1]
+that get mapped to actual threshold values in [0, W]. A population of 50 such chromosomes
+is evolved over 40 generations.
+
+Each generation:
+  1. We evaluate every individual — run the simulation and compute expected cost
+  2. Tournament selection picks the best 15 candidates as parents
+  3. Single-point crossover mixes pairs of parents to create offspring
+  4. With 10% probability, a gene in the offspring gets randomly mutated
+  5. The top 2 solutions from the previous generation are carried over unchanged (elitism)
+
+This process gradually pushes the population toward better and better policies.
+
+
+STEP 6 — Running the Experiments
+----------------------------------
+Once the core system is in place, we run a series of experiments to understand how different
+parameters affect the optimal policy.
+
+Discretization Study (exp_m.py):
+  We test m = [10, 50, 100, 500, 1000, 5000, 16000] and check where MSP and RSP converge.
+  This is important because higher m gives more accurate results but takes much longer
+  to compute. We used this to justify using m = 100 during GA optimization and a higher m
+  for final result verification.
+
+Disaster Cost Analysis (exp_A_CD.py):
+  We vary CD across [500, 1000, 2000, 5000] and look at how the optimal policy changes.
+  Higher CD means disasters are much more expensive, so the GA learns to abort sooner —
+  better to pay a small rescue cost than risk everything.
+
+Reliability × Cost Study (exp_eta_cd.py):
+  We vary both η (unit reliability) and CD simultaneously. This creates a 2D landscape of
+  optimal policies. More reliable units can push further before needing to abort; less reliable
+  ones need more conservative thresholds.
+
+Rescue Stress Study (exp_delta_cd.py):
+  We vary δ (the stress factor on the rescue phase) alongside CD. When rescue is very stressful
+  (high δ), the remaining units are more likely to fail during rescue, making it less effective.
+  The GA responds by adjusting the thresholds accordingly.
+
+Policy Comparison (exp_policy_comparison.py):
+  We benchmark the GA policy against two simple baselines:
+    - Never abort: L(k) = [0, 0, 0, 0, 0] — always push through
+    - Always abort: L(k) = [W, W, W, W, W] — give up at the first failure
+  The GA consistently outperforms both.
+
+Tradeoff Analysis (exp_tradeoff.py):
+  By sweeping the threshold values, we trace out curves showing the tradeoff between MSP
+  and RSP. These Pareto-style curves help visualize the design space.
+
+
+STEP 7 — Saving and Visualizing Results
+-----------------------------------------
+All results are saved automatically to the results/ directory using save_results.py:
+
+  results/GA/          — best policy, convergence history, final cost
+  results/m_analysis/  — discretization study outputs
+  results/A_CD/        — disaster cost experiment results
+  results/eta_CD/      — reliability × cost master analysis CSV
+  results/delta_CD/    — rescue stress results
+
+Plots are generated using visualization/plot.py These include:
+  - GA convergence curve (how cost drops over generations)
+  - Policy bar charts (what L(k) looks like)
+  - Tradeoff curves
+
+
+STEP 8 — Interpreting the Results
+-----------------------------------
+The most important output is the optimal policy L(k) and the expected cost under that policy.
+
+A few things we noticed:
+  - L(k) tends to be higher when more units are active. This makes intuitive sense — if you
+    still have 5 out of 6 units, you can afford to be bolder and push further before aborting.
+    But if you're down to 2 units, abort sooner.
+  - Higher CD consistently leads to earlier aborts across all conditions. The system learns
+    that the risk of disaster outweighs the rescue cost.
+  - The GA typically found policies 20–40% cheaper than the naive baselines.
+  - Running the GA for 40 generations was usually enough to see convergence — cost improvements
+    leveled off well before the final generation.
+
+
+SUMMARY
+--------
+The overall flow is pretty straightforward:
+
+  Parameters → Weibull Reliability Model → Monte Carlo Simulation
+      → Performance Metrics (MSP, RSP, Cost)
+      → Genetic Algorithm Optimization
+      → Experiments & Sensitivity Analyses
+      → Results, Plots, and Insights
+
+Each piece builds on the last. The simulation tells us how to evaluate a policy; the GA
+tells us which policy is best; the experiments tell us how robust that answer is across
+different conditions.
